@@ -48,9 +48,10 @@ import kotlin.math.atan
 import kotlin.math.hypot
 
 /**
- * Camera Probe: kiểm tra xem một máy Android 10 có thể chạy luồng camera logic và luồng
- * ống kính vật lý góc siêu rộng trong CÙNG một phiên chụp hay không (để chuyển ống kính
- * không bị đen màn hình), đồng thời đo thời gian chuyển theo cách đóng/mở camera truyền thống.
+ * Camera Probe: kiểm tra xem một máy Android 10 có thể chạy 2 luồng camera (chọn theo ID:
+ * 0 chính, 2 siêu rộng, 3 tele, 4 đen trắng — bảng của Huawei P50 Pro) trong CÙNG một phiên
+ * chụp hay không (để chuyển ống kính không bị đen màn hình), đồng thời đo thời gian chuyển
+ * theo cách đóng/mở camera truyền thống.
  */
 class MainActivity : Activity() {
 
@@ -79,7 +80,7 @@ class MainActivity : Activity() {
     private var dualMode = false
     private var dualPhysId: String? = null
     private var dualLogicalId: String? = null
-    private var target = Target.LOGICAL
+    private var target = Target.STREAM1
     private var zoomIndex = 0
     private val zooms = floatArrayOf(1f, 2f, 3.5f, 5f, 8f)
     private var lastActivePhys: String? = null
@@ -96,7 +97,36 @@ class MainActivity : Activity() {
     private var lastFrame1 = 0L
     private var lastFrame2 = 0L
 
-    enum class Target { LOGICAL, ULTRA_WIDE, BOTH }
+    enum class Target { STREAM1, STREAM2, BOTH }
+
+    // ID đa luồng: mỗi luồng chọn một ID camera theo bảng của Huawei P50 Pro (xem ID_NAMES).
+    @Volatile private var id1 = MAIN_ID
+    @Volatile private var id2 = "2"
+    private lateinit var btnId1: Button
+    private lateinit var btnId2: Button
+
+    companion object {
+        /**
+         * Bảng ID camera Huawei P50 Pro:
+         *  0 = camera chính 1x (mặc định toàn máy), 2 = siêu rộng 0.6x,
+         *  3 = tele 3.5x, 4 = đen trắng (B/W) 1x. Mọi số khác chỉ nhận camera chính (ID 0).
+         */
+        val ID_NAMES = linkedMapOf(
+            "0" to "camera chính 1x",
+            "2" to "siêu rộng 0.6x",
+            "3" to "tele 3.5x",
+            "4" to "đen trắng 1x"
+        )
+        const val MAIN_ID = "0"
+
+        /** Đổi số người dùng nhập thành ID thật: ngoài 0/2/3/4 hoặc nhập sai → "0". */
+        fun mapId(raw: String): String {
+            val n = raw.trim().toIntOrNull()?.toString() ?: return MAIN_ID
+            return if (n in ID_NAMES) n else MAIN_ID
+        }
+
+        fun idLabel(id: String) = "ID $id (${ID_NAMES[id] ?: ID_NAMES.getValue(MAIN_ID)})"
+    }
 
     data class Lens(
         val id: String,
@@ -116,7 +146,7 @@ class MainActivity : Activity() {
         camHandler = Handler(camThread.looper)
         camExecutor = Executor { camHandler.post(it) }
         setContentView(buildUi())
-        log("Camera Probe 1.0 | ${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE}) | Android ${Build.VERSION.RELEASE} API ${Build.VERSION.SDK_INT} | ${Build.DISPLAY}")
+        log("Camera Probe 1.1 (ID đa luồng P50 Pro) | ${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE}) | Android ${Build.VERSION.RELEASE} API ${Build.VERSION.SDK_INT} | ${Build.DISPLAY}")
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.CAMERA), 1)
         }
@@ -176,9 +206,22 @@ class MainActivity : Activity() {
             "3. Mở 2 camera" to { camHandler.post { startTwoDevices() } },
             "4. Đo đổi ID" to { camHandler.post { measureIdSwitch() } }
         ))
+        fun idButton(stream: Int) = Button(this).apply {
+            isAllCaps = false
+            textSize = 12f
+            setOnClickListener { askId(stream) }
+        }
+        btnId1 = idButton(1); btnId2 = idButton(2)
+        refreshIdButtons()
+        root.addView(HorizontalScrollView(this).apply {
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                addView(btnId1); addView(btnId2)
+            })
+        })
         root.addView(row(
-            "Logic" to { camHandler.post { setTarget(Target.LOGICAL) } },
-            "Siêu rộng" to { camHandler.post { setTarget(Target.ULTRA_WIDE) } },
+            "Luồng 1" to { camHandler.post { setTarget(Target.STREAM1) } },
+            "Luồng 2" to { camHandler.post { setTarget(Target.STREAM2) } },
             "Cả hai" to { camHandler.post { setTarget(Target.BOTH) } },
             "Zoom logic" to { camHandler.post { cycleZoom() } },
             "Dừng" to { camHandler.post { closeAll(); log("Đã đóng camera") } },
@@ -194,6 +237,39 @@ class MainActivity : Activity() {
         logScroll = ScrollView(this).apply { addView(logView) }
         root.addView(logScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         return root
+    }
+
+    private fun refreshIdButtons() {
+        btnId1.text = "Luồng 1: ${idLabel(id1)}"
+        btnId2.text = "Luồng 2: ${idLabel(id2)}"
+    }
+
+    /** Hộp nhập ID cho luồng [stream]; số ngoài 0/2/3/4 sẽ về camera chính (ID 0). */
+    private fun askId(stream: Int) {
+        val input = android.widget.EditText(this).apply {
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            setText(if (stream == 1) id1 else id2)
+            setSelectAllOnFocus(true)
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("ID camera cho luồng $stream")
+            .setMessage(
+                ID_NAMES.entries.joinToString("\n") { "${it.key} = ${it.value}" } +
+                    "\nSố khác = camera chính (ID 0)"
+            )
+            .setView(input)
+            .setPositiveButton("OK") { _, _ ->
+                val raw = input.text.toString()
+                val id = mapId(raw)
+                if (stream == 1) id1 = id else id2 = id
+                refreshIdButtons()
+                if (raw.trim() != id) {
+                    Toast.makeText(this, "Số \"$raw\" không có trong bảng → dùng ID $id", Toast.LENGTH_SHORT).show()
+                }
+                log("Luồng $stream = ${idLabel(id)}")
+            }
+            .setNegativeButton("Huỷ", null)
+            .show()
     }
 
     private fun frameListener(index: Int) = object : TextureView.SurfaceTextureListener {
@@ -312,6 +388,11 @@ class MainActivity : Activity() {
         // Probe hidden IDs that are not in the list.
         val hidden = (0..15).map { it.toString() }.filter { it !in listed && chars(it) != null }
         if (hidden.isNotEmpty()) log("ID ẩn (đọc được nhưng không có trong danh sách): ${hidden.joinToString(",")}")
+        log("Bảng ID đa luồng: " + ID_NAMES.entries.joinToString(" | ") { "${it.key}=${it.value}" } + " | số khác → 0")
+        ID_NAMES.keys.forEach { id ->
+            log("  ID $id: ${if (chars(id) != null) "đọc được" else "KHÔNG đọc được"}, ${if (id in listed) "có trong danh sách" else "ID ẩn"}")
+        }
+        log("Đang chọn: luồng 1 = ${idLabel(id1)}, luồng 2 = ${idLabel(id2)}")
         findDualCandidate()?.let { (logical, uw) ->
             log("Ứng viên phiên kép: camera logic $logical + ống kính vật lý siêu rộng $uw")
         } ?: log("Không tìm thấy camera logic nào chứa ống kính siêu rộng")
@@ -330,14 +411,6 @@ class MainActivity : Activity() {
         }
         return null
     }
-
-    /** Standalone (openable) back camera with the widest field of view, excluding [exclude]. */
-    private fun widestStandalone(exclude: String?): String? =
-        cameraManager.cameraIdList
-            .filter { it != exclude }
-            .map { lensOf(it, false) }
-            .filter { it.facing == CameraCharacteristics.LENS_FACING_BACK && it.hFov != null }
-            .maxByOrNull { it.hFov!! }?.id
 
     private fun previewSize(vararg ids: String): Size {
         val wanted = listOf(Size(1280, 720), Size(1920, 1080), Size(1440, 1080), Size(960, 720), Size(640, 480))
@@ -367,7 +440,7 @@ class MainActivity : Activity() {
         sess1 = null; sess2 = null; dev1 = null; dev2 = null
         surf1?.release(); surf2?.release(); surf1 = null; surf2 = null
         dualMode = false; dualPhysId = null; dualLogicalId = null
-        lastActivePhys = null; zoomIndex = 0; failCount = 0; target = Target.LOGICAL
+        lastActivePhys = null; zoomIndex = 0; failCount = 0; target = Target.STREAM1
     }
 
     private fun errorName(e: Int) = when (e) {
@@ -415,9 +488,15 @@ class MainActivity : Activity() {
 
     private fun startDualSession() {
         closeAll()
-        log("===== 2. PHIÊN KÉP (logic + siêu rộng vật lý trong cùng 1 phiên) =====")
-        val cand = findDualCandidate() ?: run { log("Không có camera logic chứa ống kính siêu rộng → không thử được"); return }
-        val (logicalId, uwId) = cand
+        log("===== 2. PHIÊN KÉP (luồng 1 = ${idLabel(id1)} mở làm camera logic, luồng 2 = ${idLabel(id2)} gán ống kính vật lý, cùng 1 phiên) =====")
+        val logicalId = id1
+        val uwId = id2
+        if (logicalId == uwId) { log("Luồng 1 và luồng 2 đang cùng ID $logicalId → chọn 2 ID khác nhau"); return }
+        val physIds = chars(logicalId)?.physicalCameraIds ?: emptySet<String>()
+        if (uwId !in physIds) {
+            log("ID $uwId không nằm trong ống kính vật lý của ID $logicalId (có: ${physIds.joinToString(",").ifEmpty { "không có" }}) → cặp này không chạy được phiên kép, thử '3. Mở 2 camera'")
+            return
+        }
         val size = previewSize(logicalId, uwId)
         val s1 = surfaceFor(tv1, size); val s2 = surfaceFor(tv2, size)
         if (s1 == null || s2 == null) { log("Màn hình xem trước chưa sẵn sàng, bấm lại"); return }
@@ -434,8 +513,8 @@ class MainActivity : Activity() {
                     sess1 = session
                     dualMode = true; dualLogicalId = logicalId; dualPhysId = uwId
                     log("  ✔ PHIÊN KÉP ĐƯỢC CHẤP NHẬN (${SystemClock.elapsedRealtime() - t0} ms từ lúc mở)")
-                    log("  Bấm 'Logic' / 'Siêu rộng' / 'Cả hai' để đổi luồng, 'Zoom logic' để thử tele")
-                    setTarget(Target.LOGICAL)
+                    log("  Bấm 'Luồng 1' / 'Luồng 2' / 'Cả hai' để đổi luồng, 'Zoom logic' để thử zoom")
+                    setTarget(Target.STREAM1)
                 }
 
                 override fun onConfigureFailed(session: CameraCaptureSession) {
@@ -463,12 +542,12 @@ class MainActivity : Activity() {
         val s1 = surf1 ?: return; val s2 = surf2 ?: return
         try {
             val b = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
-            if (t != Target.ULTRA_WIDE) b.addTarget(s1)
-            if (t != Target.LOGICAL) b.addTarget(s2)
+            if (t != Target.STREAM2) b.addTarget(s1)
+            if (t != Target.STREAM1) b.addTarget(s2)
             applyZoom(b)
             val now = SystemClock.elapsedRealtime()
-            if (t != Target.LOGICAL && target == Target.LOGICAL) { awaitLabel2 = "Siêu rộng"; awaiting2 = now }
-            if (t != Target.ULTRA_WIDE && target == Target.ULTRA_WIDE) { awaitLabel1 = "Logic"; awaiting1 = now }
+            if (t != Target.STREAM1 && target == Target.STREAM1) { awaitLabel2 = "Luồng 2 (${idLabel(dualPhysId ?: id2)})"; awaiting2 = now }
+            if (t != Target.STREAM2 && target == Target.STREAM2) { awaitLabel1 = "Luồng 1 (${idLabel(dualLogicalId ?: id1)})"; awaiting1 = now }
             session.setRepeatingRequest(b.build(), resultCallback, camHandler)
             log("Chuyển luồng: $target → $t")
             target = t
@@ -497,10 +576,10 @@ class MainActivity : Activity() {
 
     private fun startTwoDevices() {
         closeAll()
-        log("===== 3. MỞ 2 CAMERA CÙNG LÚC =====")
-        val firstId = findDualCandidate()?.first ?: cameraManager.cameraIdList.firstOrNull { lensOf(it, false).facing == CameraCharacteristics.LENS_FACING_BACK }
-        val secondId = widestStandalone(firstId)
-        if (firstId == null || secondId == null) { log("Không đủ camera sau để thử"); return }
+        log("===== 3. MỞ 2 CAMERA CÙNG LÚC (${idLabel(id1)} + ${idLabel(id2)}) =====")
+        val firstId = id1
+        val secondId = id2
+        if (firstId == secondId) { log("Luồng 1 và luồng 2 đang cùng ID $firstId → chọn 2 ID khác nhau"); return }
         val size = previewSize(firstId, secondId)
         val s1 = surfaceFor(tv1, size); val s2 = surfaceFor(tv2, size)
         if (s1 == null || s2 == null) { log("Màn hình xem trước chưa sẵn sàng, bấm lại"); return }
@@ -547,10 +626,10 @@ class MainActivity : Activity() {
 
     private fun measureIdSwitch() {
         closeAll()
-        log("===== 4. ĐO ĐỔI CAMERA KIỂU ĐÓNG/MỞ (như Open Camera) =====")
-        val firstId = findDualCandidate()?.first ?: cameraManager.cameraIdList.firstOrNull { lensOf(it, false).facing == CameraCharacteristics.LENS_FACING_BACK }
-        val secondId = widestStandalone(firstId)
-        if (firstId == null || secondId == null) { log("Không đủ camera sau để thử"); return }
+        log("===== 4. ĐO ĐỔI CAMERA KIỂU ĐÓNG/MỞ (${idLabel(id1)} → ${idLabel(id2)}) =====")
+        val firstId = id1
+        val secondId = id2
+        if (firstId == secondId) { log("Luồng 1 và luồng 2 đang cùng ID $firstId → chọn 2 ID khác nhau"); return }
         val size = previewSize(firstId, secondId)
         val s1 = surfaceFor(tv1, size) ?: run { log("Màn hình xem trước chưa sẵn sàng, bấm lại"); return }
         surf1 = s1
